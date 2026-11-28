@@ -1,17 +1,55 @@
-"""BluePilot: which repo's process-replay branch, at which commit, holds the references test_processes.py compares against.
+"""BluePilot: where test_processes.py's references come from: a repo's process-replay branch, at which commit.
 
 Every car compares against this repo's own references (tests.yaml publishes them on each merge into the integration
 branch). The tree decides which repo that is, not the repo CI runs in: full BluePilot (BPVERSION at the repo root) reads
 the references BluePilotDev/bluepilot publishes, bp-sunnypilot reads ford-op/bp-sunnypilot's. That holds for a
 developer's local run and for CI in a fork too. BP_REF_REPO (owner/repo) overrides it.
 
-A sync PR compares the cars that aren't BluePilot's (test_processes.py's BP_REF_CARS) against its source's references
-for the exact commit it merges: that checks that the merge, or a conflict resolution, kept stock behavior.
+A sync PR compares the other cars against its source's references at the source commit it merges, which checks that the
+merge, or a conflict resolution, kept stock behavior. BP_REF_CARS, which run BluePilot lateral, stay on this repo's own.
 """
+import json
 import os
-import subprocess
+import urllib.request
+from fnmatch import fnmatch
+from typing import NamedTuple
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.tools.lib.url_file import URLFile, URLFileException
+
+BP_REF_CARS = {"FORD"}
+
+
+class Source(NamedTuple):
+  repo: str
+  commit: str | None  # None: the repo's live ref_commit
+
+
+class Ref(NamedTuple):
+  base_url: str
+  commit: str
+
+
+class Groups[T](NamedTuple):
+  bluepilot: T  # BP_REF_CARS
+  others: T
+
+  def for_brand(self, car_brand: str) -> T:
+    return self.bluepilot if car_brand in BP_REF_CARS else self.others
+
+
+class Sync(NamedTuple):
+  mirror: str  # this repo's branch that mirrors the source
+  refs: str  # the repo whose process-replay branch has the source's references
+  heads: tuple[str, ...]  # the sync PRs' head branches
+
+
+SYNCS = {
+  # upstream-sync.yml's PR from the sunnypilot master mirror, or its resolve merge
+  "ford-op/bp-sunnypilot": Sync("sunnypilot-clean", "sunnypilot/ci-artifacts", ("sunnypilot-clean", "sync/resolve-*")),
+  # a PR from the bp-sunnypilot mirror, or bpx_sync.py's merge of it
+  "BluePilotDev/bluepilot": Sync("bp-sunnypilot", "ford-op/bp-sunnypilot", ("bp-sunnypilot", "bpx-sync/*")),
+}
 
 
 def bp_ref_repo(environ=os.environ, root=BASEDIR) -> str:
@@ -20,32 +58,55 @@ def bp_ref_repo(environ=os.environ, root=BASEDIR) -> str:
   return "BluePilotDev/bluepilot" if os.path.isfile(os.path.join(root, "BPVERSION")) else "ford-op/bp-sunnypilot"
 
 
-def merged_parent(sha: str) -> str | None:
-  """The second parent of a sync job's merge commit: the commit it merges. CI's checkout is shallow, so fetch it first."""
-  git = ["git", "-C", BASEDIR]
-  subprocess.run([*git, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--depth=2", "origin", sha], check=True)
-  return subprocess.run([*git, "rev-parse", "-q", "--verify", f"{sha}^2"], capture_output=True, text=True).stdout.strip() or None
+def github_merge_base(repo: str, mirror: str, sha: str, environ=os.environ, opener=urllib.request.urlopen) -> str:
+  """The newest mirror commit in sha's history, from GitHub's compare API (the CI checkout is shallow)."""
+  url = f"https://api.github.com/repos/{repo}/compare/{mirror}...{sha}?per_page=1"
+  headers = {"Accept": "application/vnd.github+json"} | ({"Authorization": f"Bearer {t}"} if (t := environ.get("GH_TOKEN")) else {})
+  try:
+    with opener(urllib.request.Request(url, headers=headers), timeout=30) as r:
+      return json.load(r)["merge_base_commit"]["sha"]
+  except Exception as e:
+    raise RuntimeError(f"no merge base for {repo} {mirror}...{sha}, so no source commit to compare against: {e!r}") from e
 
 
-def ref_sources(environ=os.environ, root=BASEDIR, second_parent=merged_parent):
-  """(repo, commit) for BP_REF_CARS and for the other cars; commit None = the repo's live ref_commit.
-
-  CI passes the PR's head as GITHUB_HEAD_REF (set by Actions), BP_PR_HEAD_SHA and BP_PR_HEAD_REPO (tests.yaml)."""
-  own = (bp_ref_repo(environ, root), None)
-  head_ref, head = environ.get("GITHUB_HEAD_REF", ""), environ.get("BP_PR_HEAD_SHA", "")
+def ref_sources(environ, root, merge_base=github_merge_base) -> Groups[Source]:
+  """merge_base(repo, mirror, sha): the newest mirror commit in sha's history. CI passes GITHUB_HEAD_REF (set by
+  Actions), BP_PR_HEAD_SHA, BP_PR_HEAD_REPO and BP_PR_BASE_SHA (tests.yaml)."""
+  own = Source(bp_ref_repo(environ, root), None)
+  repo, head = environ.get("GITHUB_REPOSITORY", ""), environ.get("BP_PR_HEAD_SHA", "")
+  sync = SYNCS.get(repo)
   # only this repo's own branches are sync PRs: a fork's PR can't pick what it is compared against
-  if not head or environ.get("BP_PR_HEAD_REPO") != environ.get("GITHUB_REPOSITORY"):
-    return own, own
-  # ford-op/bp-sunnypilot: upstream-sync.yml's PR from the sunnypilot master mirror, or its resolve merge
-  if head_ref == "sunnypilot-clean":
-    return own, ("sunnypilot/ci-artifacts", head)
-  # the resolve branch keeps its name when it is rebuilt on a newer upstream: its second parent is what it merges
-  if head_ref.startswith("sync/resolve-") and (up := second_parent(head)):
-    return own, ("sunnypilot/ci-artifacts", up)
-  # BluePilotDev/bluepilot: a PR from the bp-sunnypilot mirror, or bpx_sync.py's merge of it (one parent when the
-  # mirror is already merged and only the opendbc pin moves: then there is no stock merge to check)
-  if head_ref == "bp-sunnypilot":
-    return own, ("ford-op/bp-sunnypilot", head)
-  if head_ref.startswith("bpx-sync/") and (t := second_parent(head)):
-    return own, ("ford-op/bp-sunnypilot", t)
-  return own, own
+  if sync is None or not head or environ.get("BP_PR_HEAD_REPO") != repo or \
+     not any(fnmatch(environ.get("GITHUB_HEAD_REF", ""), h) for h in sync.heads):
+    return Groups(own, own)
+  # the merge base, not the head's parents: it stays right with fix commits on top or the base merged in
+  source_commit = merge_base(repo, sync.mirror, head)
+  if source_commit == merge_base(repo, sync.mirror, environ["BP_PR_BASE_SHA"]):
+    return Groups(own, own)  # nothing new from the source (bpx_sync.py moving only the opendbc pin)
+  return Groups(own, Source(sync.refs, source_commit))
+
+
+def base_url(repo: str) -> str:
+  return f"https://raw.githubusercontent.com/{repo}/refs/heads/process-replay/"
+
+
+def read_url(url: str) -> str:
+  return URLFile(url, cache=False).read().decode().strip()
+
+
+def ref_bases(local_commit: str | None, environ=os.environ, root=BASEDIR, read=read_url, merge_base=github_merge_base) -> Groups[Ref]:
+  """Ref(base_url, commit) for each car group. local_commit, the local ref_commit file's (--update-refs), stays local for
+  every car, with upstream's base URL for a reference that isn't in fakedata."""
+  if local_commit:
+    local = Ref(base_url("sunnypilot/ci-artifacts"), local_commit)
+    return Groups(local, local)
+  refs = []
+  for cars, (repo, commit) in zip((", ".join(sorted(BP_REF_CARS)), "the other cars"), ref_sources(environ, root, merge_base), strict=True):
+    if commit is None:
+      try:
+        commit = read(base_url(repo) + "ref_commit")
+      except URLFileException:
+        commit = "none-published"  # their references then fail to load, so the test fails
+    print(f"***** testing {cars} against {repo} commit {commit} *****")
+    refs.append(Ref(base_url(repo), commit))
+  return Groups(*refs)

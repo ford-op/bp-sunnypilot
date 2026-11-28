@@ -12,12 +12,11 @@ from openpilot.common.git import get_commit
 from openpilot.tools.lib.openpilotci import get_url
 from openpilot.selfdrive.test.process_replay.compare_logs import compare_logs, format_diff
 from openpilot.selfdrive.test.process_replay.diff_report import diff_process, diff_report
-from openpilot.selfdrive.test.process_replay.bp_refs import ref_sources  # BluePilot
+from openpilot.selfdrive.test.process_replay.bp_refs import ref_bases  # BluePilot
 from openpilot.selfdrive.test.process_replay.process_replay import CONFIGS, PROC_REPLAY_DIR, FAKEDATA, replay_process, \
                                                                    check_most_messages_valid
 from openpilot.tools.lib.filereader import FileReader
 from openpilot.tools.lib.logreader import LogReader, save_log
-from openpilot.tools.lib.url_file import URLFile, URLFileException
 
 source_segments = [
   ("HYUNDAI", "02c45f73a2e5c6e9|2021-01-01--19-08-22--1"),     # HYUNDAI.HYUNDAI_SONATA
@@ -69,9 +68,6 @@ excluded_interfaces = {brand for brand, platforms in interface_names.items()
                        if all(interfaces[platform].get_non_essential_params(platform).dashcamOnly for platform in platforms)} | {"body"}
 
 BASE_URL = "https://raw.githubusercontent.com/sunnypilot/ci-artifacts/refs/heads/process-replay/"
-# BluePilot: every car compares against this repo's own output from its last merge (tests.yaml publishes it). These
-# brands run BluePilot lateral, so they stay on it on a sync PR too; bp_refs.py picks each group's repo and commit
-BP_REF_CARS = {"FORD"}
 REF_COMMIT_FN = os.path.join(PROC_REPLAY_DIR, "ref_commit")
 EXCLUDED_PROCS = {"modeld", "dmonitoringmodeld"}
 
@@ -170,27 +166,14 @@ if __name__ == "__main__":
     with open(REF_COMMIT_FN) as f:
       ref_commit = f.read().strip()
   except FileNotFoundError:
-    ref_commit = URLFile(BASE_URL + "ref_commit", cache=False).read().decode().strip()
-
-  # BluePilot: local refs (--update-refs) stay local for every brand. Keyed by "car_brand in BP_REF_CARS".
-  ref_bases = {True: (BASE_URL, ref_commit), False: (BASE_URL, ref_commit)}
-  if not os.path.exists(REF_COMMIT_FN):
-    for bp_cars, (ref_repo, commit) in zip((True, False), ref_sources(), strict=True):
-      base_url = f"https://raw.githubusercontent.com/{ref_repo}/refs/heads/process-replay/"
-      if commit is None:
-        try:
-          commit = URLFile(base_url + "ref_commit", cache=False).read().decode().strip()
-        except URLFileException:
-          commit = "none-published"  # their references then fail to load, so the test fails
-      ref_bases[bp_cars] = (base_url, commit)
-      print(f"***** testing {', '.join(sorted(BP_REF_CARS)) if bp_cars else 'the other cars'} against {ref_repo} commit {commit} *****")
-    ref_commit = ref_bases[False][1]
+    ref_commit = None  # BluePilot: not sunnypilot's live ref_commit; bp_refs.py reads the chosen source's
+  refs = ref_bases(ref_commit)  # BluePilot: (base_url, commit) for each car group
 
   cur_commit = get_commit()
   if not cur_commit:
     raise Exception("Couldn't get current commit")
 
-  print(f"***** testing against commit {ref_commit} *****")
+  print(f"***** testing against commit {refs.others.commit} *****")  # BluePilot: refs
 
   # check to make sure all car brands are tested
   if full_test:
@@ -223,7 +206,7 @@ if __name__ == "__main__":
           route, seg_num = segment.rsplit("--", 1)
           ref_log_path = get_url(route, seg_num, "rlog.zst")
         else:
-          base_url, seg_ref_commit = ref_bases[car_brand in BP_REF_CARS]  # BluePilot
+          base_url, seg_ref_commit = refs.for_brand(car_brand)  # BluePilot
           ref_log_fn = os.path.join(FAKEDATA, f"{segment}_{cfg.proc_name}_{seg_ref_commit}.zst".replace("|", "_"))
           ref_log_path = ref_log_fn if os.path.exists(ref_log_fn) else base_url + os.path.basename(ref_log_fn)
 
@@ -239,7 +222,7 @@ if __name__ == "__main__":
       results[segment][proc] = result
       diffs.append((segment, proc, diff_data))
 
-  diff_short, diff_long, failed = format_diff(results, log_paths, ref_commit)
+  diff_short, diff_long, failed = format_diff(results, log_paths, refs.others.commit)  # BluePilot: refs
   if not args.update_refs:
     with open(os.path.join(PROC_REPLAY_DIR, "diff.txt"), "w") as f:
       f.write(diff_long)
