@@ -12,7 +12,7 @@ from openpilot.common.git import get_commit
 from openpilot.tools.lib.openpilotci import get_url
 from openpilot.selfdrive.test.process_replay.compare_logs import compare_logs, format_diff
 from openpilot.selfdrive.test.process_replay.diff_report import diff_process, diff_report
-from openpilot.selfdrive.test.process_replay.bp_refs import bp_ref_repo  # BluePilot
+from openpilot.selfdrive.test.process_replay.bp_refs import ref_sources  # BluePilot
 from openpilot.selfdrive.test.process_replay.process_replay import CONFIGS, PROC_REPLAY_DIR, FAKEDATA, replay_process, \
                                                                    check_most_messages_valid
 from openpilot.tools.lib.filereader import FileReader
@@ -69,10 +69,8 @@ excluded_interfaces = {brand for brand, platforms in interface_names.items()
                        if all(interfaces[platform].get_non_essential_params(platform).dashcamOnly for platform in platforms)} | {"body"}
 
 BASE_URL = "https://raw.githubusercontent.com/sunnypilot/ci-artifacts/refs/heads/process-replay/"
-# BluePilot: these brands run BluePilot lateral, so they compare against bp-sunnypilot's (or full BluePilot's) own
-# output from its last merge (tests.yaml publishes it), not stock sunnypilot's; bp_refs.py picks the repo
-BP_REF_REPO = bp_ref_repo()
-BP_BASE_URL = f"https://raw.githubusercontent.com/{BP_REF_REPO}/refs/heads/process-replay/"
+# BluePilot: every car compares against this repo's own output from its last merge (tests.yaml publishes it). These
+# brands run BluePilot lateral, so they stay on it on a sync PR too; bp_refs.py picks each group's repo and commit
 BP_REF_CARS = {"FORD"}
 REF_COMMIT_FN = os.path.join(PROC_REPLAY_DIR, "ref_commit")
 EXCLUDED_PROCS = {"modeld", "dmonitoringmodeld"}
@@ -174,14 +172,19 @@ if __name__ == "__main__":
   except FileNotFoundError:
     ref_commit = URLFile(BASE_URL + "ref_commit", cache=False).read().decode().strip()
 
-  # BluePilot: local refs (--update-refs) stay local for every brand
-  bp_ref_commit = ref_commit
+  # BluePilot: local refs (--update-refs) stay local for every brand. Keyed by "car_brand in BP_REF_CARS".
+  ref_bases = {True: (BASE_URL, ref_commit), False: (BASE_URL, ref_commit)}
   if not os.path.exists(REF_COMMIT_FN):
-    try:
-      bp_ref_commit = URLFile(BP_BASE_URL + "ref_commit", cache=False).read().decode().strip()
-    except URLFileException:
-      bp_ref_commit = "none-published"  # their references then fail to load, so the test fails
-    print(f"***** testing {', '.join(sorted(BP_REF_CARS))} against {BP_REF_REPO} commit {bp_ref_commit} *****")
+    for bp_cars, (ref_repo, commit) in zip((True, False), ref_sources(), strict=True):
+      base_url = f"https://raw.githubusercontent.com/{ref_repo}/refs/heads/process-replay/"
+      if commit is None:
+        try:
+          commit = URLFile(base_url + "ref_commit", cache=False).read().decode().strip()
+        except URLFileException:
+          commit = "none-published"  # their references then fail to load, so the test fails
+      ref_bases[bp_cars] = (base_url, commit)
+      print(f"***** testing {', '.join(sorted(BP_REF_CARS)) if bp_cars else 'the other cars'} against {ref_repo} commit {commit} *****")
+    ref_commit = ref_bases[False][1]
 
   cur_commit = get_commit()
   if not cur_commit:
@@ -220,7 +223,7 @@ if __name__ == "__main__":
           route, seg_num = segment.rsplit("--", 1)
           ref_log_path = get_url(route, seg_num, "rlog.zst")
         else:
-          seg_ref_commit, base_url = (bp_ref_commit, BP_BASE_URL) if car_brand in BP_REF_CARS else (ref_commit, BASE_URL)  # BluePilot
+          base_url, seg_ref_commit = ref_bases[car_brand in BP_REF_CARS]  # BluePilot
           ref_log_fn = os.path.join(FAKEDATA, f"{segment}_{cfg.proc_name}_{seg_ref_commit}.zst".replace("|", "_"))
           ref_log_path = ref_log_fn if os.path.exists(ref_log_fn) else base_url + os.path.basename(ref_log_fn)
 
