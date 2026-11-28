@@ -2,6 +2,7 @@ import io
 import tempfile
 import unittest
 import urllib.error
+from email.message import Message
 from pathlib import Path
 
 from openpilot.selfdrive.test.process_replay.bp_refs import Ref, Source, bp_ref_repo, github_merge_base, ref_bases, ref_sources
@@ -141,11 +142,11 @@ class TestGithubMergeBase(unittest.TestCase):
     with self.assertRaises(RuntimeError) as e:
       github_merge_base("ford-op/bp-sunnypilot", "sunnypilot-clean", self.SHA, {}, opener)
     for part in ("ford-op/bp-sunnypilot", "sunnypilot-clean", self.SHA):
-      self.assertIn(part, str(e.exception))
+      self.assertTrue(part in str(e.exception), part)
 
   def test_http_error_fails_loudly(self):
     def opener(req, timeout):
-      raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+      raise urllib.error.HTTPError(req.full_url, 404, "Not Found", Message(), None)
     self.assert_fails_naming_what_it_asked(opener)
 
   def test_no_merge_base_fails_loudly(self):
