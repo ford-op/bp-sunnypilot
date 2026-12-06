@@ -261,11 +261,11 @@ class TestVersionBranchRefs(unittest.TestCase):
     out = io.StringIO()
     with redirect_stdout(out):
       self.bases({"GITHUB_BASE_REF": "bp-7.1"})
-    self.assertIn("against BluePilotDev/bluepilot process-replay-bp-7.1 commit c1", out.getvalue())
+    self.assertTrue("against BluePilotDev/bluepilot process-replay-bp-7.1 commit c1" in out.getvalue(), out.getvalue())
     out = io.StringIO()
     with redirect_stdout(out):
       self.bases({"GITHUB_BASE_REF": "bp-dev"})
-    self.assertIn("against BluePilotDev/bluepilot commit c1", out.getvalue())
+    self.assertTrue("against BluePilotDev/bluepilot commit c1" in out.getvalue(), out.getvalue())
 
 
 if __name__ == "__main__":
